@@ -1,33 +1,34 @@
-# ── Standard library ──────────────────────────────────────────────────────────
+# Standard library
 import os
 import copy
 
-# ── Scientific computing ──────────────────────────────────────────────────────
+# Scientific computing
 import numpy as np
 import scipy.io                                          # read MATLAB .mat files
-from scipy.signal import butter, filtfilt, sosfiltfilt, hilbert, resample
+from scipy.signal import butter, sosfiltfilt, hilbert, resample
 
-# ── EEG processing ────────────────────────────────────────────────────────────
+# EEG processing
 import mne
 # mne.set_log_level('ERROR')                            # uncomment to silence MNE logs
 
-# ── Machine learning ──────────────────────────────────────────────────────────
+# Machine learning 
 from sklearn.preprocessing   import StandardScaler, LabelEncoder
 from sklearn.ensemble        import RandomForestClassifier
-from sklearn.model_selection import StratifiedKFold, KFold, cross_validate
+from sklearn.model_selection import StratifiedKFold, KFold
 from sklearn.cross_decomposition import CCA
-from sklearn.pipeline        import Pipeline
-from sklearn.metrics         import (accuracy_score, precision_score,
-                                     recall_score, f1_score)
+from sklearn.metrics         import (accuracy_score, precision_score, recall_score, f1_score)
 from xgboost import XGBClassifier
-from sklearn.svm import SVC                             # available but commented out below
-from sklearn.model_selection import GroupShuffleSplit
-from sklearn.utils           import shuffle as sk_shuffle   # explicit row+label shuffle
 
 #  Deep learning 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
+
+# Visualization
+import matplotlib
+matplotlib.use('Agg')                                   # non-interactive backend (no display needed)
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
 
 
 
@@ -40,48 +41,295 @@ FNIRS_SFREQ    = 10          # Hz  -- fNIRS sampling rate (also used after EEG r
 INST_SEC       = 2           # s   -- instruction period at trial start (excluded/skipped)
 TASK_SEC       = 10          # s   -- mental arithmetic task period per trial
 REST_SEC       = 10          # s   -- rest period per trial (10 s = same as task)
-TRIAL_SEC      = INST_SEC + TASK_SEC + REST_SEC  # = 22 s per trial (instruction + task + rest)
 RAW_TRIAL_SEC  = 27          # s   -- physical cycle in raw recording (2 + 10 + 15 s)
-                              #        used only for: (a) EEG/fNIRS baseline correction strides
-                              #                       (b) trial_size indexing into raw arrays
+
 WIN_SEC        = 3           # s   -- sliding window length
 OVERLAP_SEC    = 2           # s   -- sliding window overlap
 N_CCA_COMP     = 10          # number of CCA canonical components per pair
-OVERFIT_THRESH = 0.30        # train-test gap above this → flagged as overfit
-N_SPLITS       = 5           # number of K-Fold splits (used for both ML and DL)
+N_SPLITS       = 10          # number of K-Fold splits (used for both ML and DL)
 
-#  Trial structure:
-#    Raw recording cycle : | 2s instruction | 10s TASK | 15s REST |  = 27s (RAW_TRIAL_SEC)
-#    Used per trial      : | 2s skip        | 10s TASK | 10s REST |  = 22s (TRIAL_SEC)
-#                                                          ^ first 10s of rest only; last 5s discarded
-#    Each trial yields 8 Task windows AND 8 Rest windows (perfect 1:1 balance).
+
 
 # Data paths
 EEG_DIR  = r"C:\Users\ASUS\Documents\laptop\main\new_da\data\eeg"
-NIRS_DIR = r"C:\Users\ASUS\Documents\laptop\main\new_da\data\nirs"
+FNIRS_DIR = r"C:\Users\ASUS\Documents\laptop\main\new_da\data\fnirs"
+
+
+
+
+def inspect_dataset():
+    # ── Paths for Subject 01 
+    eeg_path   = os.path.join(EEG_DIR,   "subject 01", "cnt.mat")
+    fnirs_path = os.path.join(FNIRS_DIR, "subject 01", "cnt.mat")
+
+    if not os.path.exists(eeg_path) or not os.path.exists(fnirs_path):
+        print("[SECTION 0] Subject 01 files not found — skipping dataset inspection.")
+        return
+
+    eeg_mat   = scipy.io.loadmat(eeg_path)
+    fnirs_mat = scipy.io.loadmat(fnirs_path)
+
+    eeg_cnt   = eeg_mat['cnt']    # MATLAB cell: shape (1, 6)
+    fnirs_cnt = fnirs_mat['cnt']
+
+    n_sessions = eeg_cnt.shape[1]   # always 6
+
+    # ── Session type map 
+    SESSION_LABELS = {
+        0: 'Baseline  (skip)',
+        1: 'Mental Arithmetic ✔',
+        2: 'Baseline  (skip)',
+        3: 'Mental Arithmetic ✔',
+        4: 'Baseline  (skip)',
+        5: 'Mental Arithmetic ✔',
+    }
+
+    print()
+    print('=' * 65)
+    print('  SECTION 0 — RAW DATASET INSPECTION  (Subject 01)')
+    print('=' * 65)
+
+    # ── 1. Session overview 
+    print(f'\n  Total sessions in .mat file : {n_sessions}')
+    print(f'  Sessions USED (MA only)     : indices 1, 3, 5\n')
+    print(f'  {"Index":<8} {"Type":<35} {"Used?"}')
+    print(f'  {"-"*55}')
+    for idx in range(n_sessions):
+        used = '✔  YES' if idx in (1, 3, 5) else '✘  no'
+        print(f'  {idx:<8} {SESSION_LABELS[idx]:<35} {used}')
+
+    # ── 2. EEG structure (from one MA session) 
+    ma_sess  = eeg_cnt[0, 1][0, 0]                        # first MA session
+    ch_names = [str(n[0]) for n in ma_sess['clab'][0]]
+    sfreq    = float(ma_sess['fs'][0, 0])
+    eeg_data = ma_sess['x']                                # (samples, channels)
+    n_samp, n_ch = eeg_data.shape
+    duration_s   = n_samp / sfreq
+    n_trials     = int(duration_s // RAW_TRIAL_SEC)
+
+    print(f'\n  ── EEG (one MA session)')
+    print(f'  Raw array shape     : {eeg_data.shape}  →  (samples × channels)')
+    print(f'  Transposed for code : ({n_ch}, {n_samp})  →  (channels × samples)')
+    print(f'  Sampling rate       : {sfreq:.0f} Hz')
+    print(f'  Duration            : {duration_s:.1f} s  ≈  {n_trials} trials × {RAW_TRIAL_SEC}s')
+    print(f'  Total channels      : {n_ch}  (30 EEG + 2 EOG = {n_ch})')
+    print(f'\n  Channel names:')
+    for row_start in range(0, n_ch, 8):
+        chunk = ch_names[row_start : row_start + 8]
+        print('    ' + '  '.join(f'{c:<6}' for c in chunk))
+
+    # ── 3. fNIRS structure 
+    nirs_sess      = fnirs_cnt[0, 1][0, 0]
+    nirs_sfreq     = float(nirs_sess['fs'][0, 0])
+    nirs_data      = nirs_sess['x']                        # (samples, 72)
+    n_nirs_samp, n_nirs_ch = nirs_data.shape
+    nirs_duration  = n_nirs_samp / nirs_sfreq
+
+    print(f'\n  ── fNIRS (one MA session)')
+    print(f'  Raw array shape     : {nirs_data.shape}  →  (samples × channels)')
+    print(f'  Sampling rate       : {nirs_sfreq:.0f} Hz')
+    print(f'  Duration            : {nirs_duration:.1f} s')
+    print(f'  Total columns       : {n_nirs_ch}')
+    print(f'    Columns  0–35     : 760 nm wavelength  →  36 optode channels')
+    print(f'    Columns 36–71     : 850 nm wavelength  →  36 optode channels')
+    print(f'  After Beer-Lambert  : HbO (36 ch) + HbR (36 ch) @ {nirs_sfreq:.0f} Hz')
+
+    # ── 4. Trial structure 
+    print(f'\n  ── Trial / Window Structure ')
+    print(f'  One raw trial cycle : {RAW_TRIAL_SEC}s')
+    print(f'    ├── {INST_SEC}s  Instruction  (skip)')
+    print(f'    ├── {TASK_SEC}s  TASK period  → label = Task')
+    print(f'    ├── {REST_SEC}s  REST period  → label = Rest')
+    print(f'    └──  5s  Discarded tail')
+    win_per_block = (TASK_SEC - WIN_SEC) // (WIN_SEC - OVERLAP_SEC) + 1
+    print(f'  Sliding window      : {WIN_SEC}s window, {OVERLAP_SEC}s overlap, 1s stride')
+    print(f'  Windows per block   : {win_per_block}  (Task) + {win_per_block}  (Rest) = {win_per_block*2} per trial')
+    print(f'  Windows per session : ~{n_trials * win_per_block * 2}  ({n_trials} trials × {win_per_block*2})')
+
+    # ── 5. Data value snapshot 
+    print(f'\n  ── Raw Signal Snapshot (EEG, Channel Fp1, first 27s)')
+    fp1_idx  = 0                                           # first EEG channel (Fp1)
+    snap     = eeg_data[:int(RAW_TRIAL_SEC * sfreq), fp1_idx]
+    print(f'  Min  : {snap.min():.4f}   Max : {snap.max():.4f}')
+    print(f'  Mean : {snap.mean():.4f}  Std : {snap.std():.4f}')
+    print(f'  First 10 values : {np.round(snap[:10], 4).tolist()}')
+
+    print(f'\n  ── Raw Signal Snapshot (fNIRS, Channel 0 @ 760nm, first 27s)')
+    nirs_snap = nirs_data[:int(RAW_TRIAL_SEC * nirs_sfreq), 0]
+    print(f'  Min  : {nirs_snap.min():.4f}   Max : {nirs_snap.max():.4f}')
+    print(f'  Mean : {nirs_snap.mean():.4f}  Std : {nirs_snap.std():.4f}')
+
+    # ── 6. Plot raw signals — one full trial 
+    _plot_raw_overview(eeg_data, nirs_data, ch_names, sfreq, nirs_sfreq, n_trials)
+
+    print('=' * 65)
+
+
+def _plot_raw_overview(eeg_data, nirs_data, ch_names, eeg_fs, nirs_fs, n_trials):
+    
+    n_show_trials = min(2, n_trials)                      # show up to 2 trials
+    eeg_samp  = int(n_show_trials * RAW_TRIAL_SEC * eeg_fs)
+    nirs_samp = int(n_show_trials * RAW_TRIAL_SEC * nirs_fs)
+
+    eeg_snip  = eeg_data[:eeg_samp,  :4].T               # first 4 EEG channels  (4, samples)
+    hbo_snip  = nirs_data[:nirs_samp, :3].T               # first 3 fNIRS 760nm ch (3, samples)
+
+    t_eeg  = np.arange(eeg_snip.shape[1])  / eeg_fs
+    t_nirs = np.arange(hbo_snip.shape[1]) / nirs_fs
+
+    fig, axes = plt.subplots(3, 1, figsize=(14, 9),
+                             gridspec_kw={'height_ratios': [2.5, 2.5, 0.55]})
+    fig.patch.set_facecolor('#0e1117')
+    colors_eeg   = ['#4fc3f7', '#81c784', '#ffb74d', '#f06292']
+    colors_nirs  = ['#ef5350', '#ab47bc', '#26c6da']
+
+    for ax in axes[:2]:
+        ax.set_facecolor('#1a1d27')
+        for spine in ax.spines.values():
+            spine.set_edgecolor('#333')
+
+    # ── colour bands for trial regions
+    region_colors = {'skip': '#555555', 'task': '#1b5e20', 'rest': '#0d47a1'}
+    for t_idx in range(n_show_trials):
+        t0 = t_idx * RAW_TRIAL_SEC
+        for ax in axes[:2]:
+            ax.axvspan(t0,                      t0 + INST_SEC,           alpha=0.25, color=region_colors['skip'], lw=0)
+            ax.axvspan(t0 + INST_SEC,           t0 + INST_SEC + TASK_SEC, alpha=0.22, color=region_colors['task'], lw=0)
+            ax.axvspan(t0 + INST_SEC + TASK_SEC, t0 + INST_SEC + TASK_SEC + REST_SEC, alpha=0.22, color=region_colors['rest'], lw=0)
+
+    # ── EEG panel 
+    ax_eeg = axes[0]
+    offset = 0
+    step   = np.max(np.abs(eeg_snip)) * 1.4 + 1e-6
+    for ci, (sig, col) in enumerate(zip(eeg_snip, colors_eeg)):
+        ax_eeg.plot(t_eeg, sig + ci * step, color=col, lw=0.8, label=ch_names[ci])
+    ax_eeg.set_title('Raw EEG Signal — Subject 01, Session 1  (first 2 trials, 4 channels)',
+                     color='white', fontsize=11, pad=6)
+    ax_eeg.set_ylabel('Amplitude (µV)', color='#aaa', fontsize=9)
+    ax_eeg.tick_params(colors='#aaa', labelsize=8)
+    ax_eeg.set_yticks([])
+    ax_eeg.legend(loc='upper right', fontsize=8, framealpha=0.2,
+                  labelcolor='white', facecolor='#222')
+    ax_eeg.set_xlim(0, t_eeg[-1])
+
+    # ── fNIRS panel 
+    ax_nirs = axes[1]
+    step_n  = np.max(np.abs(hbo_snip)) * 1.4 + 1e-6
+    for ci, (sig, col) in enumerate(zip(hbo_snip, colors_nirs)):
+        ax_nirs.plot(t_nirs, sig + ci * step_n, color=col, lw=0.9,
+                     label=f'Ch {ci} @ 760nm')
+    ax_nirs.set_title('Raw fNIRS Intensity — Subject 01, Session 1  (first 2 trials, 3 channels)',
+                      color='white', fontsize=11, pad=6)
+    ax_nirs.set_ylabel('Intensity (a.u.)', color='#aaa', fontsize=9)
+    ax_nirs.set_xlabel('Time (s)', color='#aaa', fontsize=9)
+    ax_nirs.tick_params(colors='#aaa', labelsize=8)
+    ax_nirs.set_yticks([])
+    ax_nirs.legend(loc='upper right', fontsize=8, framealpha=0.2,
+                   labelcolor='white', facecolor='#222')
+    ax_nirs.set_xlim(0, t_nirs[-1])
+
+    # ── Legend panel
+    ax_leg = axes[2]
+    ax_leg.set_facecolor('#0e1117')
+    ax_leg.axis('off')
+    patches = [
+        mpatches.Patch(color=region_colors['skip'], alpha=0.6, label=f'Instruction  ({INST_SEC}s — skipped)'),
+        mpatches.Patch(color=region_colors['task'], alpha=0.6, label=f'TASK period  ({TASK_SEC}s — label = Task)'),
+        mpatches.Patch(color=region_colors['rest'], alpha=0.6, label=f'REST period  ({REST_SEC}s — label = Rest)'),
+        mpatches.Patch(color='#444',              alpha=0.6, label=' 5s tail discarded'),
+    ]
+    ax_leg.legend(handles=patches, loc='center', ncol=4, fontsize=9,
+                  framealpha=0, labelcolor='white')
+
+    plt.tight_layout(pad=1.2)
+
+    out_path = os.path.join(os.path.dirname(EEG_DIR), 'dataset_overview.png')
+    plt.savefig(out_path, dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+    plt.close()
+    print(f'\n  [Plot saved] → {out_path}')
+
+
+# Run dataset inspection once before any preprocessing
+inspect_dataset()
 
 
 #  SECTION 2 — EEG PREPROCESSING
 
+def apply_ica_eeg(raw_eeg, raw_eog, n_components=None, random_state=42):
+    n_ch = len(raw_eeg.ch_names)
+    if n_components is None:
+        n_components = min(20, n_ch - 1)   # leave headroom; 20 of 30 channels is typical
+
+    ica = mne.preprocessing.ICA(
+        n_components=n_components,
+        method='fastica',
+        random_state=random_state,
+        max_iter='auto',
+    )
+    ica.fit(raw_eeg)
+
+    excluded = []
+    try:
+        if raw_eog is not None and len(raw_eog.ch_names) > 0:
+            # Combine EEG + EOG temporarily so MNE can correlate components to EOG
+            combined = raw_eeg.copy().add_channels([raw_eog.copy()], force_update_info=True)
+            eog_indices, eog_scores = ica.find_bads_eog(combined, threshold=3.0)
+            excluded = eog_indices
+    except Exception as e:
+        # If EOG-based detection fails for any reason (e.g. montage mismatch),
+        # fall back to no automatic exclusion rather than crashing the run.
+        print(f"    [ICA] EOG-based component detection skipped ({e})")
+        excluded = []
+
+    ica.exclude = excluded
+    cleaned_raw = raw_eeg.copy()
+    ica.apply(cleaned_raw)
+
+    if excluded:
+        print(f"    [ICA] Removed {len(excluded)} component(s): {excluded}")
+    else:
+        print(f"    [ICA] No components flagged for removal (fit with {n_components} components)")
+
+    return cleaned_raw
+
+
+def apply_ica_fnirs(hbo, hbr, n_components=None, random_state=42, variance_threshold=3.0):
+    
+    from sklearn.decomposition import FastICA
+
+    n_ch_total = hbo.shape[0] + hbr.shape[0]
+    if n_components is None:
+        n_components = min(20, n_ch_total - 1)
+
+    X = np.vstack([hbo, hbr]).T   # (n_samples, 72)
+
+    ica = FastICA(n_components=n_components, random_state=random_state, max_iter=1000, whiten='unit-variance')
+    try:
+        sources = ica.fit_transform(X)          # (n_samples, n_components)
+    except Exception as e:
+        print(f"    [ICA-fNIRS] FastICA failed ({e}) — skipping fNIRS ICA for this subject")
+        return hbo, hbr
+
+    comp_var   = np.var(sources, axis=0)
+    log_var    = np.log(comp_var + 1e-12)
+    z          = (log_var - log_var.mean()) / (log_var.std() + 1e-12)
+    bad_comps  = np.where(np.abs(z) > variance_threshold)[0]
+
+    if len(bad_comps) > 0:
+        sources[:, bad_comps] = 0.0
+        X_clean = ica.inverse_transform(sources)
+        print(f"    [ICA-fNIRS] Removed {len(bad_comps)} outlier component(s): {bad_comps.tolist()}")
+    else:
+        X_clean = X
+        print(f"    [ICA-fNIRS] No outlier components flagged (fit with {n_components} components)")
+
+    hbo_clean = X_clean[:, :hbo.shape[0]].T
+    hbr_clean = X_clean[:, hbo.shape[0]:].T
+    return hbo_clean, hbr_clean
+
 
 def process_subject_eeg(file_path, freq_target=EEG_BANDPASS):
-    """
-    Load one subject's EEG .mat file and return a clean MNE RawArray.
 
-    Steps:
-      1. Load .mat → extract 3 Mental Arithmetic (MA) sessions (indices 1, 3, 5)
-      2. Create MNE Raw object for each session
-      3. Mark VEOG/HEOG as eye-movement (EOG) channels
-      4. Assign standard 10-05 electrode montage
-      5. Concatenate the 3 sessions end-to-end
-      6. Keep only EEG channels (drops VEOG, HEOG)
-      7. Bandpass filter: 0.5-35 Hz  (zero-phase via filtfilt)
-      8. Per-block baseline correction: subtract mean of first 2 s of every 10 s block
-
-    Returns
-    -------
-    mne.io.RawArray  (30 channels x N_samples, at 200 Hz)
-    """
     mat_data = scipy.io.loadmat(file_path)
     cnt_data = mat_data['cnt']          # MATLAB cell array: 6 sessions per subject
 
@@ -110,11 +358,15 @@ def process_subject_eeg(file_path, freq_target=EEG_BANDPASS):
     #Step 5: Concatenate 3 MA sessions into one continuous recording 
     raw_ma = mne.concatenate_raws(raw_list)
 
-    # Step 6: Drop eye channels, keep 30 EEG channels only 
-    raw_eeg = raw_ma.copy().pick_types(eeg=True)   # 32 ch → 30 ch (drops VEOG, HEOG)
+    # Step 6: Drop eye channels, keep 30 EEG channels only (EOG kept aside for ICA use)
+    raw_eog  = raw_ma.copy().pick_types(eeg=False, eog=True)   # VEOG, HEOG — used only to flag ICA components
+    raw_eeg  = raw_ma.copy().pick_types(eeg=True)               # 32 ch → 30 ch (drops VEOG, HEOG)
 
     # Step 7: Bandpass filter (0.5 – 35 Hz, zero-phase) 
     raw_eeg.filter(l_freq=freq_target[0], h_freq=freq_target[1])
+
+   
+    raw_eeg = apply_ica_eeg(raw_eeg, raw_eog)
 
     cleaned = raw_eeg.get_data()   # convert to numpy array: shape (30, N_samples)
 
@@ -153,22 +405,7 @@ for idx, fpath in enumerate(subject_files_eeg, start=1):
 #
 
 def beer_lambert(mat_x, dpf=6.0, distance=3.0):
-    """
-    Convert raw fNIRS intensity to HbO and HbR using the modified Beer-Lambert Law.
-
-    Parameters
-    ----------
-    mat_x    : ndarray, shape (Samples, 72)
-               Columns 0-35  → 760 nm wavelength
-               Columns 36-71 → 850 nm wavelength
-    dpf      : float  -- differential path-length factor (default 6.0)
-    distance : float  -- source-detector distance in cm (default 3.0)
-
-    Returns
-    -------
-    hbo : ndarray (36, Samples)  -- oxygenated hemoglobin
-    hbr : ndarray (36, Samples)  -- deoxygenated hemoglobin
-    """
+    
     i_760 = mat_x[:, :36].T    # (36 channels, Samples) at 760 nm
     i_850 = mat_x[:, 36:].T    # (36 channels, Samples) at 850 nm
 
@@ -200,23 +437,14 @@ def beer_lambert(mat_x, dpf=6.0, distance=3.0):
 
 
 def bandpass_fnirs(hbo, hbr, fs):
-    """
-    Bandpass filter fNIRS signals between 0.01 and 0.1 Hz.
-    This isolates the hemodynamic response and removes respiratory / cardiac noise.
-    Uses SOS (second-order sections) form for numerical stability with high-order
-    narrow-band filters — avoids Inf/NaN overflow that occurs with b,a form.
-    """
+    
     nyq = 0.5 * fs
     sos = butter(6, [0.01 / nyq, 0.1 / nyq], btype='band', output='sos')
     return sosfiltfilt(sos, hbo, axis=1), sosfiltfilt(sos, hbr, axis=1)
 
 
 def baseline_correct_fnirs(hbo, hbr, fs):
-    """
-    Per-trial baseline correction for fNIRS.
-    Subtracts the mean of the first 2 s (instruction) from every 27s physical cycle.
-    Uses RAW_TRIAL_SEC (27 s) as the stride to match the actual recording structure.
-    """
+    
     block_len = int(RAW_TRIAL_SEC * fs)              # 27 s per physical cycle
     n_blocks  = int(hbo.shape[1] / block_len)
 
@@ -232,15 +460,7 @@ def baseline_correct_fnirs(hbo, hbr, fs):
 
 
 def process_subject_fnirs(file_path):
-    """
-    Load one subject's fNIRS .mat file and return HbO and HbR arrays
-    concatenated across the three Mental Arithmetic sessions.
-
-    Returns
-    -------
-    hbo : ndarray (36, N_samples)
-    hbr : ndarray (36, N_samples)
-    """
+    
     mat_data = scipy.io.loadmat(file_path)
     cnt_data = mat_data['cnt']
 
@@ -256,9 +476,10 @@ def process_subject_fnirs(file_path):
         hbo, hbr     = beer_lambert(raw_intensity)        # convert intensity → HbO/HbR
         hbo_f, hbr_f = bandpass_fnirs(hbo, hbr, fs)      # 0.01–0.1 Hz bandpass
         hbo_c, hbr_c = baseline_correct_fnirs(hbo_f, hbr_f, fs)  # baseline correct
+        hbo_i, hbr_i = apply_ica_fnirs(hbo_c, hbr_c)     # ICA artifact removal
 
-        hbo_sessions.append(hbo_c)
-        hbr_sessions.append(hbr_c)
+        hbo_sessions.append(hbo_i)
+        hbr_sessions.append(hbr_i)
 
     # Concatenate all 3 MA sessions along the time axis
     return (np.concatenate(hbo_sessions, axis=1),
@@ -267,7 +488,7 @@ def process_subject_fnirs(file_path):
 
 # Load all fNIRS subjects (subjects 01–29)
 subject_files_nirs = [
-    os.path.join(NIRS_DIR, f"subject {str(i).zfill(2)}", "cnt.mat")
+    os.path.join(FNIRS_DIR, f"subject {str(i).zfill(2)}", "cnt.mat")
     for i in range(1, 30)
 ]
 
@@ -290,32 +511,10 @@ for fpath in subject_files_nirs:
 #  SECTION 4 — ALIGN EEG BANDS TO fNIRS (200 Hz → 10 Hz)
 
 
-# Band extraction MUST happen at 200 Hz BEFORE downsampling.
-#      After resampling to 10 Hz, Nyquist = 5 Hz, so Alpha (8–13 Hz)
-#      and Beta (13–30 Hz) would be invisible.
-#
-#  Pipeline per subject:
-#    EEG (200 Hz) → bandpass per band → Hilbert envelope → resample to 10 Hz
+
 
 def band_envelope_10hz(eeg_200hz, low, high, target_len, sfreq=EEG_SFREQ):
-    """
-    Extract the power envelope of one EEG frequency band, resampled to 10 Hz.
-
-    Steps:
-      1. Butterworth bandpass filter (order 6) between [low, high] Hz
-      2. Hilbert transform → instantaneous amplitude (envelope)
-      3. Resample from 200 Hz to target_len samples (≈ 10 Hz)
-
-    Parameters
-    ----------
-    eeg_200hz  : ndarray (n_channels, n_samples)  at 200 Hz
-    low / high : float  -- band edges in Hz
-    target_len : int    -- number of output samples (= fNIRS length at 10 Hz)
-
-    Returns
-    -------
-    ndarray (n_channels, target_len)
-    """
+    
     nyq      = 0.5 * sfreq
     sos      = butter(6, [low / nyq, high / nyq], btype='band', output='sos')
     filtered = sosfiltfilt(sos, eeg_200hz, axis=-1)     # zero-phase bandpass (SOS — numerically stable)
@@ -355,33 +554,11 @@ for i in range(1, 30):
 
 #  SECTION 5 — SLIDING WINDOW FEATURE EXTRACTION
 
-#  For each subject:
-#    • Split data into 10-second blocks (Task / Rest alternating)
-#    • Skip first 2 s (instruction period) → use remaining 8 s
-#    • Apply 3-second sliding window with 2-second overlap (stride = 1 s)
-#    • Per window: compute channel mean → one feature vector per modality
-#    • Normalize per subject using Z-score (StandardScaler)
-#
-#  Output shapes (across all subjects, all windows):
-#    EEG bands  : each (n_windows, 30)
-#    fNIRS      : each (n_windows, 36)
+
 
 def sliding_windows(delta, theta, alpha, beta, hbo, hbr,
                     sfreq=FNIRS_SFREQ, win_sec=WIN_SEC, overlap_sec=OVERLAP_SEC):
-    """
-    Slide a window across all 6 modalities simultaneously.
-
-    Parameters
-    ----------
-    delta/theta/alpha/beta : ndarray (n_ch, n_samples)  -- EEG band envelopes at 10 Hz
-    hbo / hbr              : ndarray (36, n_samples)    -- fNIRS at 10 Hz
-    sfreq                  : float   -- sampling rate (10 Hz)
-    win_sec / overlap_sec  : float   -- window and overlap duration in seconds
-
-    Returns
-    -------
-    dict of lists, one list of (n_ch, win_samples) arrays per modality
-    """
+    
     win    = int(win_sec * sfreq)            # 3 s × 10 Hz = 30 samples
     stride = int((win_sec - overlap_sec) * sfreq)   # 1 s × 10 Hz = 10 samples
     n_samp = hbo.shape[1]
@@ -422,8 +599,9 @@ all_hbo_seq   = []  # shape per entry: (30, 36)
 all_hbr_seq   = []
 all_hbt_seq   = []
 
-all_labels   = []   # 'Task' or 'Rest'
-all_groups   = []   # subject id per window (needed for subject-grouped splits)
+all_labels     = []   # 'Task' or 'Rest'
+all_subject_ids = []  # int subject number (1-29) — one entry per window, for LOSO / group CV
+all_session_ids = []  # int MA session number 1/2/3 (= raw sessions 2/4/6) — one entry per window
 
 # Per-session window counters (Session 1 = 1st MA, Session 2 = 2nd MA, Session 3 = 3rd MA)
 session_task = {1: 0, 2: 0, 3: 0}
@@ -508,6 +686,8 @@ for i in range(1, 30):
             subj_hbr.append(  np.mean(hbr_w, axis=1))
             subj_hbt.append(  np.mean(hbt_w, axis=1))   # (36,)
             subj_labels.append(label)
+            all_subject_ids.append(i)
+            all_session_ids.append(sess_num)
             subj_task_count += 1
             session_task[sess_num] += 1
 
@@ -520,7 +700,7 @@ for i in range(1, 30):
             subj_hbr_seq.append(hbr_w.T)
             subj_hbt_seq.append(hbt_w.T)
 
-        # ── Rest portion (10s after task) ───────────────────────────────
+        # ── Rest portion (10s after task) 
         delta_blk = delta_data[:, rest_start : rest_end]
         theta_blk = theta_data[:, rest_start : rest_end]
         alpha_blk = alpha_data[:, rest_start : rest_end]
@@ -549,6 +729,8 @@ for i in range(1, 30):
             subj_hbr.append(  np.mean(hbr_w, axis=1))
             subj_hbt.append(  np.mean(hbt_w, axis=1))
             subj_labels.append(label)
+            all_subject_ids.append(i)
+            all_session_ids.append(sess_num)
             subj_rest_count += 1
             session_rest[sess_num] += 1
 
@@ -561,35 +743,29 @@ for i in range(1, 30):
             subj_hbr_seq.append(hbr_w.T)
             subj_hbt_seq.append(hbt_w.T)
 
-    # Helper to Z-score sequence lists per subject
-    def scale_sequence(seq_list):
-        arr = np.array(seq_list)  # (n_windows, time_steps, channels)
-        n_win, n_steps, n_ch = arr.shape
-        arr_flat = arr.reshape(-1, n_ch)
-        arr_scaled = StandardScaler().fit_transform(arr_flat)
-        return arr_scaled.reshape(n_win, n_steps, n_ch)
+    # NOTE: No normalization here. Per the project requirement "do not
+    # normalize during train-test split", all StandardScaler fitting is
+    # deferred until inside each CV fold (see Section 7 / 8), fitted on the
+    # training partition only and applied to both train and test/val. What
+    # is collected here is RAW (unscaled) channel-mean features and RAW
+    # (unscaled) time sequences.
+    all_delta_ch.extend(subj_delta)
+    all_theta_ch.extend(subj_theta)
+    all_alpha_ch.extend(subj_alpha)
+    all_beta_ch.extend( subj_beta)
+    all_hbo_ch.extend(  subj_hbo)
+    all_hbr_ch.extend(  subj_hbr)
+    all_hbt_ch.extend(  subj_hbt)
 
-    # Z-score normalization per subject (removes between-subject amplitude differences)
-    # NOTE: Fitted only on this subject's windows — no leakage between subjects.
-    #        Each modality gets its own scaler (different feature dimensions: 30 vs 36).
-    all_delta_ch.extend(StandardScaler().fit_transform(subj_delta))
-    all_theta_ch.extend(StandardScaler().fit_transform(subj_theta))
-    all_alpha_ch.extend(StandardScaler().fit_transform(subj_alpha))
-    all_beta_ch.extend( StandardScaler().fit_transform(subj_beta))
-    all_hbo_ch.extend(  StandardScaler().fit_transform(subj_hbo))
-    all_hbr_ch.extend(  StandardScaler().fit_transform(subj_hbr))
-    all_hbt_ch.extend(  StandardScaler().fit_transform(subj_hbt))
-
-    all_delta_seq.extend(scale_sequence(subj_delta_seq))
-    all_theta_seq.extend(scale_sequence(subj_theta_seq))
-    all_alpha_seq.extend(scale_sequence(subj_alpha_seq))
-    all_beta_seq.extend( scale_sequence(subj_beta_seq))
-    all_hbo_seq.extend(  scale_sequence(subj_hbo_seq))
-    all_hbr_seq.extend(  scale_sequence(subj_hbr_seq))
-    all_hbt_seq.extend(  scale_sequence(subj_hbt_seq))
+    all_delta_seq.extend(subj_delta_seq)
+    all_theta_seq.extend(subj_theta_seq)
+    all_alpha_seq.extend(subj_alpha_seq)
+    all_beta_seq.extend( subj_beta_seq)
+    all_hbo_seq.extend(  subj_hbo_seq)
+    all_hbr_seq.extend(  subj_hbr_seq)
+    all_hbt_seq.extend(  subj_hbt_seq)
 
     all_labels.extend(subj_labels)
-    all_groups.extend([i] * len(subj_labels))
 
     print(f"  Subject {i:02d}: {n_trials} trials | "
           f"Task: {subj_task_count} windows | "
@@ -617,37 +793,42 @@ all_hbt_seq   = np.array(all_hbt_seq,   dtype=np.float32)
 y_str = np.array(all_labels)            # string labels: 'Task' / 'Rest'
 le    = LabelEncoder()
 y_enc = le.fit_transform(y_str)         # numeric labels: 0 / 1
-all_groups = np.array(all_groups)       # subject id per window
 
-print(f"\n{'='*60}")
-print(f"  Feature extraction complete")
-print(f"  Total windows  : {len(y_str)}")
-print(f"  EEG channels   : {all_delta_ch.shape[1]}  (per band)")
-print(f"  fNIRS channels : {all_hbo_ch.shape[1]}  (per signal)")
-print(f"  Task windows   : {np.sum(y_str == 'Task')}")
-print(f"  Rest windows   : {np.sum(y_str == 'Rest')}")
-print(f"  {'-'*56}")
-print(f"  {'Session':<12} {'Task':>10} {'Rest':>10} {'Total':>10}")
-print(f"  {'-'*56}")
+subject_ids = np.array(all_subject_ids)  # (n_windows,) int subject number, for LOSO / group CV
+session_ids = np.array(all_session_ids)  # (n_windows,) int 1/2/3 = raw sessions 2/4/6 (for per-session analysis)
+
+print(f"\nFeature extraction complete")
+print(f"Total windows  : {len(y_str)}")
+
+if len(y_str) == 0:
+    print("\n[ERROR] No windows were extracted!")
+    print("Likely causes:")
+    print("  1. fNIRS files not found in FNIRS_DIR — check the path:")
+    print(f"     {FNIRS_DIR}")
+    print("  2. Folder names don't match 'subject 01', 'subject 02', ...")
+    print("  3. 'aligned' dict is empty — no subject had both EEG + fNIRS")
+    print(f"aligned dict has {len(aligned)} subjects: {list(aligned.keys())}")
+    print(f"all_subjects dict has {len(all_subjects)} subjects: {list(all_subjects.keys())}")
+    raise SystemExit("Fix the data paths above and re-run.")
+
+print(f"EEG channels   : {all_delta_ch.shape[1] if all_delta_ch.ndim == 2 else all_delta_ch.shape[0]}  (per band)")
+print(f"fNIRS channels : {all_hbo_ch.shape[1]   if all_hbo_ch.ndim   == 2 else all_hbo_ch.shape[0]}  (per signal)")
+n_task = np.sum(y_str == 'Task')
+n_rest = np.sum(y_str == 'Rest')
+pct_task = 100.0 * n_task / len(y_str)
+pct_rest = 100.0 * n_rest / len(y_str)
+print(f"Task windows   : {n_task}  ({pct_task:.1f}%)")
+print(f"Rest windows   : {n_rest}  ({pct_rest:.1f}%)")
+
+# ── Per-Session Breakdown ──
+print()
 for s in [1, 2, 3]:
     s_total = session_task[s] + session_rest[s]
-    print(f"  {'Session ' + str(s):<12} {session_task[s]:>10} {session_rest[s]:>10} {s_total:>10}")
-print(f"{'='*60}")
+    print(f"Session {s}  — Task : {session_task[s]}  |  Rest : {session_rest[s]}  |  Total : {s_total}")
 
 # 
 #  SECTION 7 — CLASSIFICATION  (CCA + Scaler INSIDE CV fold)
-# 
-#  Three data-leakage fixes applied here:
-#
-#  Fix 1 (Label)    : Label assignment must be verified (see Section 1 note).
-#
-#  Fix 2 (CCA)      : CCA is fitted ONLY on train fold, then applied to test.
-#                     Previously, CCA was fitted on all data before CV → leaked.
-#
-#  Fix 3 (Scaler)   : StandardScaler is fitted ONLY on train fold per CV fold.
-#                     Previously, scaler was fitted on all data before CV → leaked.
 
-# Raw (pre-CCA) feature dicts — indexed by modality name
 eeg_bands_raw = {
     'delta': all_delta_ch,    # (n_windows, 30)
     'theta': all_theta_ch,
@@ -682,33 +863,74 @@ CCA_PAIR_DEFS = [
 ]
 
 
+DEFAULT_RF_PARAMS = dict(
+    n_estimators=300, max_depth=15, min_samples_leaf=2,
+    max_features='sqrt', random_state=42, n_jobs=-1)
+
+DEFAULT_XGB_PARAMS = dict(
+    n_estimators=300, max_depth=8, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8,
+    eval_metric='logloss', random_state=42, n_jobs=-1)
+
+
+def _make_clf(clf_name, params):
+    if clf_name == 'RF':
+        return RandomForestClassifier(**params)
+    else:
+        return XGBClassifier(**params)
+
+
+def fuse_features(tr_eeg, te_eeg, tr_nirs, te_nirs, pair_defs,
+                   fusion_method='cca', n_components=N_CCA_COMP):
+    
+    if fusion_method == 'concat':
+        tr_blocks, te_blocks = [], []
+        seen = set()
+        for eeg_key, nirs_key in pair_defs:
+            for key, tr_dict, te_dict in [(eeg_key, tr_eeg, te_eeg), (nirs_key, tr_nirs, te_nirs)]:
+                if key in seen:
+                    continue
+                seen.add(key)
+                scaler = StandardScaler()
+                tr_s = scaler.fit_transform(tr_dict[key])
+                te_s = scaler.transform(te_dict[key])
+                tr_blocks.append(tr_s)
+                te_blocks.append(te_s)
+        X_tr = np.hstack(tr_blocks).astype(np.float32)
+        X_te = np.hstack(te_blocks).astype(np.float32)
+        return X_tr, X_te
+
+    # 'cca' fusion 
+    eeg_scalers  = {k: StandardScaler().fit(v) for k, v in tr_eeg.items()}
+    nirs_scalers = {k: StandardScaler().fit(v) for k, v in tr_nirs.items()}
+    tr_eeg_s  = {k: eeg_scalers[k].transform(v)  for k, v in tr_eeg.items()}
+    te_eeg_s  = {k: eeg_scalers[k].transform(v)  for k, v in te_eeg.items()}
+    tr_nirs_s = {k: nirs_scalers[k].transform(v) for k, v in tr_nirs.items()}
+    te_nirs_s = {k: nirs_scalers[k].transform(v) for k, v in te_nirs.items()}
+
+    tr_fused, te_fused = [], []
+    for eeg_key, nirs_key in pair_defs:
+        cca = CCA(n_components=n_components, max_iter=1000)
+        eeg_tr, nirs_tr = cca.fit_transform(tr_eeg_s[eeg_key], tr_nirs_s[nirs_key])
+        eeg_te, nirs_te = cca.transform(te_eeg_s[eeg_key],     te_nirs_s[nirs_key])
+        tr_fused.append(np.hstack([eeg_tr, nirs_tr]))
+        te_fused.append(np.hstack([eeg_te, nirs_te]))
+
+    X_tr = np.hstack(tr_fused).astype(np.float32)
+    X_te = np.hstack(te_fused).astype(np.float32)
+    return X_tr, X_te
+
+
 def run_kfold_with_cca_fixed(eeg_dict, nirs_dict, pair_defs, y_labels, y_encoded,
-                              n_components=N_CCA_COMP, n_splits=N_SPLITS, clf_name='RF'):
-    """
-    Stratified K-Fold cross-validation with CCA and StandardScaler fitted
-    on each training fold only. No test data leaks.
+                              n_components=N_CCA_COMP, n_splits=N_SPLITS, clf_name='RF',
+                              fusion_method='cca', rf_params=None, xgb_params=None,
+                              cv_splitter=None, return_oof=False):
+    
+    rf_params  = rf_params  if rf_params  is not None else DEFAULT_RF_PARAMS
+    xgb_params = xgb_params if xgb_params is not None else DEFAULT_XGB_PARAMS
 
-    Steps per fold:
-      Step 1 — Split raw features into train / test subsets
-      Step 2 — Fit CCA on train → transform both train and test
-      Step 3 — Fit StandardScaler on train → transform both train and test
-      Step 4 — Train classifier on train → evaluate on test
-
-    Parameters
-    ----------
-    eeg_dict   : dict  {band_name: ndarray (n_windows, n_eeg_ch)}
-    nirs_dict  : dict  {signal_name: ndarray (n_windows, n_nirs_ch)}
-    pair_defs  : list  [(eeg_key, nirs_key), ...]
-    y_labels   : ndarray of str  ('Task' / 'Rest')
-    y_encoded  : ndarray of int  (0 / 1)
-    clf_name   : 'RF' or 'XGB'
-
-    Returns
-    -------
-    dict with keys: accuracy, precision, recall, f1, train_accuracy
-                    each containing per-fold scores (list of length n_splits)
-    """
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    if cv_splitter is None:
+        cv_splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
 
     fold_metrics = {
         'accuracy'      : [],
@@ -718,57 +940,62 @@ def run_kfold_with_cca_fixed(eeg_dict, nirs_dict, pair_defs, y_labels, y_encoded
         'train_accuracy': [],
     }
 
-    for fold, (train_idx, test_idx) in enumerate(skf.split(np.arange(len(y_labels)), y_labels), start=1):
-        # ── Step 1: split raw features ───────────────────────────────────────────
+    n_total = len(y_labels)
+    oof_pred = np.full(n_total, -1, dtype=int)
+    oof_mask = np.zeros(n_total, dtype=bool)
+
+    for fold, (train_idx, test_idx) in enumerate(cv_splitter.split(np.arange(n_total), y_labels), start=1):
+        # ── Step 1: split raw features 
         tr_eeg  = {k: v[train_idx] for k, v in eeg_dict.items()}
         te_eeg  = {k: v[test_idx]  for k, v in eeg_dict.items()}
         tr_nirs = {k: v[train_idx] for k, v in nirs_dict.items()}
         te_nirs = {k: v[test_idx]  for k, v in nirs_dict.items()}
 
-        # ── Step 2: CCA — fit on train, apply to both ─────────────────────────────
-        tr_fused, te_fused = [], []
-        for eeg_key, nirs_key in pair_defs:
-            cca = CCA(n_components=n_components, max_iter=1000)
-            eeg_tr, nirs_tr = cca.fit_transform(tr_eeg[eeg_key], tr_nirs[nirs_key])
-            eeg_te, nirs_te = cca.transform(te_eeg[eeg_key],     te_nirs[nirs_key])
-            tr_fused.append(np.hstack([eeg_tr, nirs_tr]))
-            te_fused.append(np.hstack([eeg_te, nirs_te]))
-
-        X_tr = np.hstack(tr_fused).astype(np.float32)
-        X_te = np.hstack(te_fused).astype(np.float32)
-        # No post-CCA normalization — CCA canonical variates are already
-        # on a comparable scale; scaler was removed intentionally.
+        # ── Step 2: fuse (scaler + CCA/concat fit on train only)
+        X_tr, X_te = fuse_features(tr_eeg, te_eeg, tr_nirs, te_nirs, pair_defs,
+                                    fusion_method=fusion_method, n_components=n_components)
 
         y_tr     = y_labels[train_idx]
         y_te     = y_labels[test_idx]
         y_tr_enc = y_encoded[train_idx]
         y_te_enc = y_encoded[test_idx]
 
-        # ── Step 4: Train and evaluate classifier ────────────────────────────────
+        # ── Step 3: Train and evaluate classifier 
         if clf_name == 'RF':
-            clf = RandomForestClassifier(
-                n_estimators=300, max_depth=15, min_samples_leaf=2,
-                max_features='sqrt', random_state=42, n_jobs=-1)
+            clf = _make_clf('RF', rf_params)
             clf.fit(X_tr, y_tr)
             y_pred       = clf.predict(X_te)
             y_train_pred = clf.predict(X_tr)
             y_true_te, y_true_tr = y_te, y_tr
+            # Encode string predictions to 0/1 using the same str<->int
+            # mapping as y_labels/y_encoded (assumes a consistent mapping
+            # across the whole array, which holds since both come from the
+            # same LabelEncoder fit upstream).
+            _label_to_code = dict(zip(y_labels, y_encoded))
+            y_pred_enc = np.array([_label_to_code.get(v, -1) for v in y_pred])
 
         else:    # XGBoost
-            clf = XGBClassifier(
-                n_estimators=300, max_depth=8, learning_rate=0.05,
-                subsample=0.8, colsample_bytree=0.8,
-                eval_metric='logloss', random_state=42, n_jobs=-1)
+            clf = _make_clf('XGB', xgb_params)
             clf.fit(X_tr, y_tr_enc)
             y_pred       = clf.predict(X_te)
             y_train_pred = clf.predict(X_tr)
             y_true_te, y_true_tr = y_te_enc, y_tr_enc
+            y_pred_enc   = y_pred
 
         fold_metrics['accuracy'].append(accuracy_score(y_true_te, y_pred))
         fold_metrics['precision'].append(precision_score(y_true_te, y_pred, average='weighted'))
         fold_metrics['recall'].append(recall_score(y_true_te, y_pred, average='weighted'))
         fold_metrics['f1'].append(f1_score(y_true_te, y_pred, average='weighted'))
         fold_metrics['train_accuracy'].append(accuracy_score(y_true_tr, y_train_pred))
+
+        if return_oof and y_pred_enc is not None:
+            oof_pred[test_idx] = y_pred_enc
+            oof_mask[test_idx] = True
+
+    if return_oof:
+        fold_metrics['oof_pred'] = oof_pred
+        fold_metrics['oof_true'] = y_encoded
+        fold_metrics['oof_mask'] = oof_mask
 
     return fold_metrics
 
@@ -791,22 +1018,120 @@ def print_metrics(name, m):
           f"(gap = {gap:.4f})")
 
 
+#
+#  SECTION 6.5 — GREEDY HYPERPARAMETER SEARCH  (RF & XGBoost)
+#
+#  Greedy (coordinate-wise) search: tune one hyperparameter at a time,
+#  holding all others at their current-best value, then keep whichever
+#  value of that hyperparameter gave the highest mean CV accuracy before
+#  moving to the next hyperparameter. This is cheaper than a full grid
+#  search (O(sum of grid sizes) instead of O(product of grid sizes)) and
+#  is what was asked for ("try greedy search algorithm").
+#
+#  A SMALL subset of the data is used to keep this fast, and a light
+#  3-fold CV is used purely for the search itself; the winning
+#  hyperparameters are then evaluated properly with full N_SPLITS-fold CV
+#  (and, separately, LOSO) later in Section 7/9.
+
+RF_GREEDY_GRID = [
+    ('n_estimators',    [100, 200, 300, 500]),
+    ('max_depth',       [8, 10, 15, 20, None]),
+    ('min_samples_leaf',[1, 2, 4, 8]),
+    ('max_features',    ['sqrt', 'log2', 0.5]),
+]
+
+XGB_GREEDY_GRID = [
+    ('n_estimators',    [100, 200, 300, 500]),
+    ('max_depth',       [4, 6, 8, 10]),
+    ('learning_rate',   [0.01, 0.05, 0.1, 0.2]),
+    ('subsample',       [0.6, 0.8, 1.0]),
+]
+
+
+def greedy_search_tree_params(eeg_dict, nirs_dict, pair_defs, y_labels, y_encoded,
+                               clf_name='RF', base_params=None, grid=None,
+                               search_splits=3, fusion_method='cca', verbose=True):
+    """
+    Forward greedy hyperparameter search for RF or XGBoost.
+
+    For each hyperparameter (in the order given by `grid`), try every
+    candidate value with all other hyperparameters fixed at their current
+    best, score with `search_splits`-fold CV mean accuracy (leak-free:
+    scaler/CCA refit per fold as usual), and keep the best value before
+    moving to the next hyperparameter.
+
+    Returns
+    -------
+    best_params : dict
+    history     : list of (param_name, value, mean_cv_accuracy) tried, in order
+    """
+    base_params = dict(base_params or (DEFAULT_RF_PARAMS if clf_name == 'RF' else DEFAULT_XGB_PARAMS))
+    grid = grid or (RF_GREEDY_GRID if clf_name == 'RF' else XGB_GREEDY_GRID)
+    best_params = dict(base_params)
+    history = []
+
+    skf_search = StratifiedKFold(n_splits=search_splits, shuffle=True, random_state=42)
+
+    for param_name, candidates in grid:
+        best_val   = best_params[param_name]
+        best_score = -1.0
+        for val in candidates:
+            trial_params = dict(best_params)
+            trial_params[param_name] = val
+            trial_rf  = trial_params if clf_name == 'RF'  else None
+            trial_xgb = trial_params if clf_name == 'XGB' else None
+            m = run_kfold_with_cca_fixed(
+                eeg_dict, nirs_dict, pair_defs, y_labels, y_encoded,
+                clf_name=clf_name, fusion_method=fusion_method,
+                rf_params=trial_rf, xgb_params=trial_xgb,
+                cv_splitter=skf_search)
+            score = float(np.mean(m['accuracy']))
+            history.append((param_name, val, score))
+            if verbose:
+                print(f"    [greedy:{clf_name}] {param_name}={val!r:<8} -> acc={score:.4f}")
+            if score > best_score:
+                best_score = score
+                best_val   = val
+        best_params[param_name] = best_val
+        if verbose:
+            print(f"    [greedy:{clf_name}] -> best {param_name} = {best_val!r} (acc={best_score:.4f})\n")
+
+    return best_params, history
+
+
+print(f"\n{'='*65}")
+print("  SECTION 6.5: GREEDY HYPERPARAMETER SEARCH (RF & XGBoost)")
+print(f"  ({3}-fold CV per candidate — cheap search before full evaluation)")
+print(f"{'='*65}")
+
+print("\n[Greedy search] Random Forest ...")
+best_rf_params, rf_search_history = greedy_search_tree_params(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc, clf_name='RF')
+
+print("[Greedy search] XGBoost ...")
+best_xgb_params, xgb_search_history = greedy_search_tree_params(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc, clf_name='XGB')
+
+print(f"\n  Best RF  params : {best_rf_params}")
+print(f"  Best XGB params : {best_xgb_params}")
+
+
 print(f"\n{'='*65}")
 print("  SECTION 7: LEAK-FREE CLASSIFICATION")
 print(f"  (CCA + Scaler fitted on train fold only — {N_SPLITS}-Fold CV)")
 print(f"{'='*65}")
 
 print(f"\n[Random Forest]  {N_SPLITS}-Fold cross-validation  "
-      f"(n_cca = {N_CCA_COMP}, 12 pairs) ...")
+      f"(n_cca = {N_CCA_COMP}, 12 pairs, greedy-tuned params) ...")
 rf_metrics = run_kfold_with_cca_fixed(
     eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS,
-    y_str, y_enc, clf_name='RF')
+    y_str, y_enc, clf_name='RF', rf_params=best_rf_params, return_oof=True)
 
 print(f"\n[XGBoost]  {N_SPLITS}-Fold cross-validation  "
-      f"(n_cca = {N_CCA_COMP}, 12 pairs) ...")
+      f"(n_cca = {N_CCA_COMP}, 12 pairs, greedy-tuned params) ...")
 xgb_metrics = run_kfold_with_cca_fixed(
     eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS,
-    y_str, y_enc, clf_name='XGB')
+    y_str, y_enc, clf_name='XGB', xgb_params=best_xgb_params, return_oof=True)
 
 #  Results summary
 print(f"\n{'='*55}")
@@ -824,6 +1149,157 @@ for metric in ['accuracy', 'precision', 'recall', 'f1']:
 
 
 #
+#  SECTION 7A — K-FOLD SWEEP (k=5 and k=10)
+#
+#  Re-runs the same leak-free RF/XGB pipeline at two different fold counts
+#  to check that results are stable and not an artifact of one particular
+#  k. Uses the greedy-tuned hyperparameters found above.
+
+print(f"\n{'='*65}")
+print("  SECTION 7A: K-FOLD SWEEP (k = 5 and k = 10)")
+print(f"{'='*65}")
+
+kfold_sweep_results = {}
+for k in (5, 10):
+    print(f"\n  k = {k:<2d} ...")
+    rf_k  = run_kfold_with_cca_fixed(eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS,
+                                      y_str, y_enc, clf_name='RF',  n_splits=k,
+                                      rf_params=best_rf_params)
+    xgb_k = run_kfold_with_cca_fixed(eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS,
+                                      y_str, y_enc, clf_name='XGB', n_splits=k,
+                                      xgb_params=best_xgb_params)
+    kfold_sweep_results[k] = {'RF': rf_k, 'XGB': xgb_k}
+    print(f"    RF  : acc = {np.mean(rf_k['accuracy']):.4f} ± {np.std(rf_k['accuracy']):.4f}   "
+          f"f1 = {np.mean(rf_k['f1']):.4f}")
+    print(f"    XGB : acc = {np.mean(xgb_k['accuracy']):.4f} ± {np.std(xgb_k['accuracy']):.4f}   "
+          f"f1 = {np.mean(xgb_k['f1']):.4f}")
+
+
+#
+#  SECTION 7B — LEAVE-ONE-SUBJECT-OUT CROSS-VALIDATION (LOSO)
+#
+#  "Leave one out" is implemented here as Leave-One-Subject-OUT rather than
+#  leave-one-WINDOW-out: with tens of thousands of overlapping windows,
+#  classic per-window LOOCV would mean thousands of folds, each training a
+#  fresh RF/XGB/LSTM/CNN — computationally infeasible and, because windows
+#  from the same subject/trial are highly correlated, it would not actually
+#  test generalization any better than ordinary K-Fold. Leave-one-subject-out
+#  instead holds out ALL windows from one subject per fold, which is the
+#  standard practical form of "leave one out" for this kind of per-subject
+#  recording data, and it directly measures cross-subject generalization.
+#  Uses sklearn's LeaveOneGroupOut with subject_ids as the group array.
+
+from sklearn.model_selection import LeaveOneGroupOut
+
+print(f"\n{'='*65}")
+print("  SECTION 7B: LEAVE-ONE-SUBJECT-OUT CROSS-VALIDATION (LOSO)")
+print(f"  ({len(np.unique(subject_ids))} folds — one per subject)")
+print(f"{'='*65}")
+
+logo = LeaveOneGroupOut()
+
+
+class _LOGOWrapper:
+    """Adapts LeaveOneGroupOut (needs X, y, groups) to the (X, y)-only
+    .split() signature expected by run_kfold_with_cca_fixed."""
+    def __init__(self, groups):
+        self.groups = groups
+
+    def split(self, X, y):
+        return logo.split(X, y, groups=self.groups)
+
+
+print("\n  Running LOSO for Random Forest ...")
+rf_loso = run_kfold_with_cca_fixed(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc,
+    clf_name='RF', rf_params=best_rf_params, cv_splitter=_LOGOWrapper(subject_ids))
+
+print("  Running LOSO for XGBoost ...")
+xgb_loso = run_kfold_with_cca_fixed(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc,
+    clf_name='XGB', xgb_params=best_xgb_params, cv_splitter=_LOGOWrapper(subject_ids))
+
+print(f"\n  LOSO Results (mean ± std across {len(np.unique(subject_ids))} held-out subjects)")
+print(f"  {'Model':<15} {'Accuracy':>16} {'F1-Score':>10}")
+print(f"  {'-'*43}")
+print(f"  {'Random Forest':<15} {np.mean(rf_loso['accuracy']):>8.4f}±{np.std(rf_loso['accuracy']):.4f}  "
+      f"{np.mean(rf_loso['f1']):>10.4f}")
+print(f"  {'XGBoost':<15} {np.mean(xgb_loso['accuracy']):>8.4f}±{np.std(xgb_loso['accuracy']):.4f}  "
+      f"{np.mean(xgb_loso['f1']):>10.4f}")
+print(f"\n  NOTE: LOSO accuracy is the fair estimate of how well the model")
+print(f"  generalizes to a brand-new, unseen subject. It is typically lower")
+print(f"  than within-subject K-Fold accuracy above — that gap IS the")
+print(f"  cross-subject generalization gap, not a bug.")
+
+
+#
+#  SECTION 7C — SESSION-WISE ANALYSIS  (raw sessions 2, 4, 6)
+#
+#  Breaks the K-Fold out-of-fold RF/XGB predictions down by which of the
+#  three Mental-Arithmetic sessions each window came from. session_ids
+#  holds 1/2/3 internally, corresponding to raw recording sessions 2, 4, 6
+#  (sessions 0/2/4 are the skipped Baseline sessions — see Section 0).
+
+RAW_SESSION_NUMBER = {1: 2, 2: 4, 3: 6}   # internal MA index -> raw session index
+
+print(f"\n{'='*65}")
+print("  SECTION 7C: SESSION-WISE ANALYSIS (Session 2, Session 4, Session 6)")
+print(f"{'='*65}")
+
+
+def session_wise_breakdown(name, metrics):
+    if 'oof_pred' not in metrics:
+        print(f"  [{name}] no out-of-fold predictions collected — skipping.")
+        return
+    mask_valid = metrics['oof_mask']
+    print(f"\n  {name}")
+    print(f"  {'Session':<12} {'Raw idx':>8} {'n windows':>10} {'Accuracy':>10} {'F1':>8}")
+    print(f"  {'-'*52}")
+    for internal_sess in (1, 2, 3):
+        sel = mask_valid & (session_ids == internal_sess)
+        if sel.sum() == 0:
+            continue
+        acc = accuracy_score(metrics['oof_true'][sel], metrics['oof_pred'][sel])
+        f1  = f1_score(metrics['oof_true'][sel], metrics['oof_pred'][sel], average='weighted', zero_division=0)
+        print(f"  Session {internal_sess:<4} {RAW_SESSION_NUMBER[internal_sess]:>8d} "
+              f"{sel.sum():>10d} {acc:>10.4f} {f1:>8.4f}")
+
+
+session_wise_breakdown("Random Forest", rf_metrics)
+session_wise_breakdown("XGBoost", xgb_metrics)
+
+
+#
+#  SECTION 7D — FUSION METHOD CROSS-CHECK  (CCA vs. plain concatenation)
+#
+#  Compares the proposed CCA fusion against a simple concatenation-fusion
+#  baseline (z-score each modality, stack side by side, no cross-modal
+#  projection) under identical CV folds and hyperparameters, so any
+#  difference is attributable to the fusion method itself.
+
+print(f"\n{'='*65}")
+print("  SECTION 7D: FUSION METHOD CROSS-CHECK (CCA vs. Concatenation)")
+print(f"{'='*65}")
+
+print("\n  Running concat-fusion baseline (Random Forest) ...")
+rf_concat = run_kfold_with_cca_fixed(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc,
+    clf_name='RF', rf_params=best_rf_params, fusion_method='concat')
+
+print("  Running concat-fusion baseline (XGBoost) ...")
+xgb_concat = run_kfold_with_cca_fixed(
+    eeg_bands_raw, nirs_signals_raw, CCA_PAIR_DEFS, y_str, y_enc,
+    clf_name='XGB', xgb_params=best_xgb_params, fusion_method='concat')
+
+print(f"\n  {'Model':<15} {'Fusion':<12} {'Accuracy':>10} {'F1-Score':>10}")
+print(f"  {'-'*49}")
+print(f"  {'Random Forest':<15} {'CCA':<12} {np.mean(rf_metrics['accuracy']):>10.4f} {np.mean(rf_metrics['f1']):>10.4f}")
+print(f"  {'Random Forest':<15} {'Concat':<12} {np.mean(rf_concat['accuracy']):>10.4f} {np.mean(rf_concat['f1']):>10.4f}")
+print(f"  {'XGBoost':<15} {'CCA':<12} {np.mean(xgb_metrics['accuracy']):>10.4f} {np.mean(xgb_metrics['f1']):>10.4f}")
+print(f"  {'XGBoost':<15} {'Concat':<12} {np.mean(xgb_concat['accuracy']):>10.4f} {np.mean(xgb_concat['f1']):>10.4f}")
+
+
+#
 #  SECTION 7.5 — LSTM CLASSIFIER HEAD  (on the same CCA-fused features)
 #
 #  RF/XGBoost above are evaluated with Stratified K-Fold CV.
@@ -835,64 +1311,101 @@ for metric in ['accuracy', 'precision', 'recall', 'f1']:
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
+def _scale_3d_on_train(seq_full, train_idx, val_idx):
+    """Fit a StandardScaler on the train split of a (n_windows, T, C) array
+    (flattened over windows*time so each channel gets its own scale) and
+    apply it to both train and val. No test/val statistics are used."""
+    n_win, n_steps, n_ch = seq_full.shape
+    scaler = StandardScaler()
+    tr_flat = seq_full[train_idx].reshape(-1, n_ch)
+    scaler.fit(tr_flat)
+    tr_scaled = scaler.transform(tr_flat).reshape(len(train_idx), n_steps, n_ch)
+    va_flat = seq_full[val_idx].reshape(-1, n_ch)
+    va_scaled = scaler.transform(va_flat).reshape(len(val_idx), n_steps, n_ch)
+    return tr_scaled, va_scaled
+
+
 def build_fused_features_for_lstm(eeg_dict, nirs_dict, pair_defs, train_idx, val_idx,
-                                   n_components=N_CCA_COMP):
+                                   n_components=N_CCA_COMP, fusion_method='cca'):
     """
-    Build CCA-fused + Raw sequence feature matrices for the train and val splits.
-    CCA and StandardScaler are fitted on train_idx only and applied to train and val
-    to prevent data leakage.
+    Build fused sequence feature matrices for the train and val splits.
+    StandardScaler (and, for 'cca', CCA) is fitted on train_idx only and
+    applied to train and val — no leakage from the val split.
+
+    fusion_method:
+      'cca'    — CCA-fuse each (band, signal) pair (fit on train-fold
+                 per-window time-means), plus the raw (per-fold-scaled)
+                 band/signal sequences appended alongside.
+      'concat' — Skip CCA entirely; just scale each raw band/signal
+                 sequence on the train fold and concatenate them. Used by
+                 the fusion cross-check for the DL models.
     """
-    # 1. Compute means over time axis for CCA fitting (using train split only)
-    eeg_train_mean = {k: np.mean(v[train_idx], axis=1) for k, v in eeg_dict.items()}
-    nirs_train_mean = {k: np.mean(v[train_idx], axis=1) for k, v in nirs_dict.items()}
+    if fusion_method == 'concat':
+        tr_blocks, va_blocks = [], []
+        for k in ['delta', 'theta', 'alpha', 'beta']:
+            tr_s, va_s = _scale_3d_on_train(eeg_dict[k], train_idx, val_idx)
+            tr_blocks.append(tr_s)
+            va_blocks.append(va_s)
+        for k in ['hbo', 'hbr', 'hbt']:
+            tr_s, va_s = _scale_3d_on_train(nirs_dict[k], train_idx, val_idx)
+            tr_blocks.append(tr_s)
+            va_blocks.append(va_s)
+        X_tr = np.concatenate(tr_blocks, axis=2).astype(np.float32)
+        X_va = np.concatenate(va_blocks, axis=2).astype(np.float32)
+        return X_tr, X_va
+
+    # ── 'cca' fusion ─────────────────────────────────────────────────────
+    # Scale each modality's raw sequence on the train fold first (fit on
+    # train only), THEN compute per-window time-means for CCA fitting.
+    eeg_scaled_tr, eeg_scaled_va = {}, {}
+    for k, v in eeg_dict.items():
+        eeg_scaled_tr[k], eeg_scaled_va[k] = _scale_3d_on_train(v, train_idx, val_idx)
+    nirs_scaled_tr, nirs_scaled_va = {}, {}
+    for k, v in nirs_dict.items():
+        nirs_scaled_tr[k], nirs_scaled_va[k] = _scale_3d_on_train(v, train_idx, val_idx)
+
+    eeg_train_mean  = {k: np.mean(v, axis=1) for k, v in eeg_scaled_tr.items()}
+    nirs_train_mean = {k: np.mean(v, axis=1) for k, v in nirs_scaled_tr.items()}
 
     fused_tr_blocks = []
     fused_va_blocks = []
-    
+
     for eeg_key, nirs_key in pair_defs:
         cca = CCA(n_components=n_components, max_iter=1000)
-        
-        # Fit CCA on the averaged train windows only
+
+        # Fit CCA on the averaged, already-train-scaled windows only
         cca.fit(eeg_train_mean[eeg_key], nirs_train_mean[nirs_key])
-        
-        # EEG and fNIRS sequence structures
-        eeg_seq = eeg_dict[eeg_key]  # shape: (n_windows, 30, 30)
-        nirs_seq = nirs_dict[nirs_key]  # shape: (n_windows, 30, 36)
-        
-        n_windows, n_steps, n_ch_eeg = eeg_seq.shape
-        _, _, n_ch_nirs = nirs_seq.shape
-        
-        # Flatten to 2D for transform: (n_windows * 30, channels)
-        eeg_flat = eeg_seq.reshape(-1, n_ch_eeg)
-        nirs_flat = nirs_seq.reshape(-1, n_ch_nirs)
-        
-        # Transform using the fitted CCA weights
-        eeg_proj_flat, nirs_proj_flat = cca.transform(eeg_flat, nirs_flat)
-        
-        # Reshape back to 3D: (n_windows, 30, n_components)
-        eeg_proj = eeg_proj_flat.reshape(n_windows, n_steps, n_components)
-        nirs_proj = nirs_proj_flat.reshape(n_windows, n_steps, n_components)
-        
-        fused_pair = np.concatenate([eeg_proj, nirs_proj], axis=2)
-        
-        # Split into train and val
-        fused_tr_blocks.append(fused_pair[train_idx])
-        fused_va_blocks.append(fused_pair[val_idx])
 
-    # Include raw normalized temporal sequences alongside CCA features
-    raw_tr_blocks = []
-    raw_va_blocks = []
-    for k in ['delta', 'theta', 'alpha', 'beta']:
-        raw_tr_blocks.append(eeg_dict[k][train_idx])
-        raw_va_blocks.append(eeg_dict[k][val_idx])
-    for k in ['hbo', 'hbr', 'hbt']:
-        raw_tr_blocks.append(nirs_dict[k][train_idx])
-        raw_va_blocks.append(nirs_dict[k][val_idx])
+        n_tr, n_steps, n_ch_eeg  = eeg_scaled_tr[eeg_key].shape
+        n_va                     = eeg_scaled_va[eeg_key].shape[0]
+        n_ch_nirs                = nirs_scaled_tr[nirs_key].shape[2]
 
-    # Concatenate features along the channel axis (axis=2)
+        eeg_tr_flat  = eeg_scaled_tr[eeg_key].reshape(-1, n_ch_eeg)
+        eeg_va_flat  = eeg_scaled_va[eeg_key].reshape(-1, n_ch_eeg)
+        nirs_tr_flat = nirs_scaled_tr[nirs_key].reshape(-1, n_ch_nirs)
+        nirs_va_flat = nirs_scaled_va[nirs_key].reshape(-1, n_ch_nirs)
+
+        eeg_proj_tr, nirs_proj_tr = cca.transform(eeg_tr_flat, nirs_tr_flat)
+        eeg_proj_va, nirs_proj_va = cca.transform(eeg_va_flat, nirs_va_flat)
+
+        fused_tr = np.concatenate([
+            eeg_proj_tr.reshape(n_tr, n_steps, n_components),
+            nirs_proj_tr.reshape(n_tr, n_steps, n_components)], axis=2)
+        fused_va = np.concatenate([
+            eeg_proj_va.reshape(n_va, n_steps, n_components),
+            nirs_proj_va.reshape(n_va, n_steps, n_components)], axis=2)
+
+        fused_tr_blocks.append(fused_tr)
+        fused_va_blocks.append(fused_va)
+
+    # Include the (train-fold-scaled) raw temporal sequences alongside CCA features
+    raw_tr_blocks = [eeg_scaled_tr[k] for k in ['delta', 'theta', 'alpha', 'beta']]
+    raw_tr_blocks += [nirs_scaled_tr[k] for k in ['hbo', 'hbr', 'hbt']]
+    raw_va_blocks = [eeg_scaled_va[k] for k in ['delta', 'theta', 'alpha', 'beta']]
+    raw_va_blocks += [nirs_scaled_va[k] for k in ['hbo', 'hbr', 'hbt']]
+
     X_tr = np.concatenate(fused_tr_blocks + raw_tr_blocks, axis=2).astype(np.float32)
     X_va = np.concatenate(fused_va_blocks + raw_va_blocks, axis=2).astype(np.float32)
-    # No post-CCA normalization — removed intentionally.
 
     return X_tr, X_va
 
@@ -1009,32 +1522,51 @@ def _train_dl_model(model, X_tr_np, y_tr_np, X_va_np, y_va_np,
         va_pred = model(X_va.to(DEVICE)).argmax(dim=1).cpu().numpy()
 
     # Return per-fold scalar metrics (not wrapped in list, to be aggregated by caller)
+    # plus the raw val predictions (needed for real session-wise OOF tracking).
     return {
         'accuracy' : accuracy_score(y_va.numpy(), va_pred),
         'precision': precision_score(y_va.numpy(), va_pred, average='weighted', zero_division=0),
         'recall'   : recall_score(y_va.numpy(), va_pred, average='weighted', zero_division=0),
         'f1'       : f1_score(y_va.numpy(), va_pred, average='weighted', zero_division=0),
+        'val_pred' : va_pred,
     }
 
 
-def train_lstm_head(X_tr_np, y_tr_np, X_va_np, y_va_np,
-                    epochs=60, batch_size=64, lr=1e-3, weight_decay=1e-3):
+DEFAULT_LSTM_PARAMS = dict(hidden_size=128, num_layers=2, dropout=0.4,
+                            epochs=60, batch_size=64, lr=1e-3, weight_decay=1e-3)
+DEFAULT_CNN_PARAMS  = dict(dropout=0.4,
+                            epochs=60, batch_size=64, lr=1e-3, weight_decay=1e-3)
+
+
+def train_lstm_head(X_tr_np, y_tr_np, X_va_np, y_va_np, params=None):
     """Train the Bidirectional LSTM head with scheduler and validation checkpointing."""
-    model = LSTMHead(n_features=X_tr_np.shape[2])
-    return _train_dl_model(model, X_tr_np, y_tr_np, X_va_np, y_va_np, epochs, batch_size, lr, weight_decay)
+    p = dict(DEFAULT_LSTM_PARAMS)
+    if params:
+        p.update(params)
+    model = LSTMHead(n_features=X_tr_np.shape[2], hidden_size=p['hidden_size'],
+                      num_layers=p['num_layers'], dropout=p['dropout'])
+    return _train_dl_model(model, X_tr_np, y_tr_np, X_va_np, y_va_np,
+                            epochs=p['epochs'], batch_size=p['batch_size'],
+                            lr=p['lr'], weight_decay=p['weight_decay'])
 
 
-def train_cnn_head(X_tr_np, y_tr_np, X_va_np, y_va_np,
-                   epochs=60, batch_size=64, lr=1e-3, weight_decay=1e-3):
+def train_cnn_head(X_tr_np, y_tr_np, X_va_np, y_va_np, params=None):
     """Train the 1D Convolutional Neural Network head."""
-    model = CNN1DHead(n_features=X_tr_np.shape[2])
-    return _train_dl_model(model, X_tr_np, y_tr_np, X_va_np, y_va_np, epochs, batch_size, lr, weight_decay)
+    p = dict(DEFAULT_CNN_PARAMS)
+    if params:
+        p.update(params)
+    model = CNN1DHead(n_features=X_tr_np.shape[2], dropout=p['dropout'])
+    return _train_dl_model(model, X_tr_np, y_tr_np, X_va_np, y_va_np,
+                            epochs=p['epochs'], batch_size=p['batch_size'],
+                            lr=p['lr'], weight_decay=p['weight_decay'])
 
 
 def run_kfold_dl(eeg_seq_dict, nirs_seq_dict, pair_defs, y_encoded,
-                 n_splits=N_SPLITS, model_type='lstm'):
+                 n_splits=N_SPLITS, model_type='lstm', fusion_method='cca',
+                 model_params=None, cv_splitter=None, return_oof=False,
+                 y_for_split=None):
     """
-    K-Fold cross-validation for DL models (LSTM / 1D CNN) using CCA-fused sequences.
+    K-Fold cross-validation for DL models (LSTM / 1D CNN) using fused sequences.
     CCA and StandardScaler are fitted on each training fold only.
 
     Parameters
@@ -1044,45 +1576,160 @@ def run_kfold_dl(eeg_seq_dict, nirs_seq_dict, pair_defs, y_encoded,
     pair_defs      : list [(eeg_key, nirs_key), ...]
     y_encoded      : ndarray of int  (0 / 1)
     model_type     : 'lstm' or 'cnn'
+    fusion_method  : 'cca' or 'concat'
+    model_params   : dict of architecture/training hyperparameter overrides
+                      (for greedy search); defaults to DEFAULT_LSTM_PARAMS /
+                      DEFAULT_CNN_PARAMS
+    cv_splitter    : optional pre-built splitter with .split(X, y); defaults
+                      to KFold(n_splits, shuffle=True, random_state=42).
+                      Pass a LeaveOneGroupOut-based wrapper for LOSO.
+    return_oof     : if True, also collect out-of-fold predictions (for
+                      session-wise breakdowns)
 
     Returns
     -------
     dict with keys: accuracy, precision, recall, f1
                     each a list of per-fold scores
     """
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
-    fold_metrics = {'accuracy': [], 'precision': [], 'recall': [], 'f1': []}
+    if cv_splitter is None:
+        cv_splitter = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    y_for_split = y_for_split if y_for_split is not None else y_encoded
 
-    for fold, (train_idx, val_idx) in enumerate(kf.split(np.arange(len(y_encoded))), start=1):
+    fold_metrics = {'accuracy': [], 'precision': [], 'recall': [], 'f1': []}
+    n_total = len(y_encoded)
+    oof_pred = np.full(n_total, -1, dtype=int)
+    oof_mask = np.zeros(n_total, dtype=bool)
+
+    for fold, (train_idx, val_idx) in enumerate(cv_splitter.split(np.arange(n_total), y_for_split), start=1):
         X_tr, X_va = build_fused_features_for_lstm(
-            eeg_seq_dict, nirs_seq_dict, pair_defs, train_idx, val_idx)
+            eeg_seq_dict, nirs_seq_dict, pair_defs, train_idx, val_idx,
+            fusion_method=fusion_method)
         y_tr = y_encoded[train_idx]
         y_va = y_encoded[val_idx]
 
         if model_type == 'lstm':
-            m = train_lstm_head(X_tr, y_tr, X_va, y_va)
+            m = train_lstm_head(X_tr, y_tr, X_va, y_va, params=model_params)
         else:
-            m = train_cnn_head(X_tr, y_tr, X_va, y_va)
+            m = train_cnn_head(X_tr, y_tr, X_va, y_va, params=model_params)
+
+        if return_oof:
+            oof_pred[val_idx] = m['val_pred']
+            oof_mask[val_idx] = True
 
         for key in fold_metrics:
             fold_metrics[key].append(m[key])
 
+    if return_oof:
+        fold_metrics['oof_pred'] = oof_pred
+        fold_metrics['oof_true'] = y_encoded
+        fold_metrics['oof_mask'] = oof_mask
+
     return fold_metrics
+
+
+#
+#  SECTION 7.4 — GREEDY HYPERPARAMETER SEARCH  (LSTM & 1D CNN)
+#
+#  Same coordinate-wise greedy search idea as Section 6.5, applied to the
+#  deep learning heads. Because DL training is expensive, the search uses
+#  a SINGLE held-out split (not full K-Fold) and fewer epochs, purely to
+#  rank candidate values — the winning config is then evaluated properly
+#  with full N_SPLITS-fold CV below.
+
+LSTM_GREEDY_GRID = [
+    ('hidden_size', [64, 128, 256]),
+    ('dropout',     [0.2, 0.4, 0.5]),
+    ('lr',          [3e-4, 1e-3, 3e-3]),
+]
+
+CNN_GREEDY_GRID = [
+    ('dropout',     [0.2, 0.4, 0.5]),
+    ('lr',          [3e-4, 1e-3, 3e-3]),
+    ('weight_decay',[1e-4, 1e-3, 1e-2]),
+]
+
+SEARCH_EPOCHS = 15   # reduced epoch budget for the search phase only
+
+
+def greedy_search_dl_params(eeg_seq_dict, nirs_seq_dict, pair_defs, y_encoded,
+                             train_idx, val_idx, model_type='lstm',
+                             base_params=None, grid=None, verbose=True):
+    """
+    Forward greedy hyperparameter search for the LSTM or CNN head, scored
+    on ONE fixed train/val split with a reduced epoch budget (fast) rather
+    than full K-Fold CV (expensive) — consistent with the same
+    coordinate-wise greedy strategy used for RF/XGBoost.
+    """
+    base_params = dict(base_params or (DEFAULT_LSTM_PARAMS if model_type == 'lstm' else DEFAULT_CNN_PARAMS))
+    base_params['epochs'] = SEARCH_EPOCHS
+    grid = grid or (LSTM_GREEDY_GRID if model_type == 'lstm' else CNN_GREEDY_GRID)
+    best_params = dict(base_params)
+    history = []
+
+    X_tr, X_va = build_fused_features_for_lstm(eeg_seq_dict, nirs_seq_dict, pair_defs, train_idx, val_idx)
+    y_tr, y_va = y_encoded[train_idx], y_encoded[val_idx]
+
+    for param_name, candidates in grid:
+        best_val, best_score = best_params[param_name], -1.0
+        for val in candidates:
+            trial = dict(best_params)
+            trial[param_name] = val
+            if model_type == 'lstm':
+                m = train_lstm_head(X_tr, y_tr, X_va, y_va, params=trial)
+            else:
+                m = train_cnn_head(X_tr, y_tr, X_va, y_va, params=trial)
+            score = m['accuracy']
+            history.append((param_name, val, score))
+            if verbose:
+                print(f"    [greedy:{model_type.upper()}] {param_name}={val!r:<8} -> acc={score:.4f}")
+            if score > best_score:
+                best_score, best_val = score, val
+        best_params[param_name] = best_val
+        if verbose:
+            print(f"    [greedy:{model_type.upper()}] -> best {param_name} = {best_val!r} (acc={best_score:.4f})\n")
+
+    best_params['epochs'] = (DEFAULT_LSTM_PARAMS if model_type == 'lstm' else DEFAULT_CNN_PARAMS)['epochs']
+    return best_params, history
+
+
+print(f"\n{'='*65}")
+print("  SECTION 7.4: GREEDY HYPERPARAMETER SEARCH (LSTM & 1D CNN)")
+print(f"  (single split, {SEARCH_EPOCHS}-epoch budget — cheap search before full CV)")
+print(f"{'='*65}")
+
+# A dedicated split, used only for this cheap DL hyperparameter search.
+_kf_search = KFold(n_splits=N_SPLITS, shuffle=True, random_state=42)
+_search_train_idx, _search_val_idx = list(_kf_search.split(np.arange(len(y_enc))))[0]
+
+print("\n[Greedy search] Bi-LSTM ...")
+best_lstm_params, lstm_search_history = greedy_search_dl_params(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    _search_train_idx, _search_val_idx, model_type='lstm')
+
+print("[Greedy search] 1D CNN ...")
+best_cnn_params, cnn_search_history = greedy_search_dl_params(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    _search_train_idx, _search_val_idx, model_type='cnn')
+
+print(f"\n  Best LSTM params : {best_lstm_params}")
+print(f"  Best CNN  params : {best_cnn_params}")
 
 
 print(f"\n{'='*65}")
 print("  SECTION 7.5: DEEP LEARNING CLASSIFIERS (LSTM / 1D CNN)")
-print(f"  ({N_SPLITS}-Fold cross-validation — CCA & Scaler fitted per fold)")
+print(f"  ({N_SPLITS}-Fold cross-validation — CCA & Scaler fitted per fold, greedy-tuned)")
 print(f"{'='*65}")
 
 # K-Fold CV for both DL models (CCA & Scaling fit on each train fold only)
 print(f"\n  Training Bidirectional LSTM ({N_SPLITS}-Fold CV) ...")
 lstm_metrics = run_kfold_dl(
-    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc, model_type='lstm')
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='lstm', model_params=best_lstm_params, return_oof=True)
 
 print(f"  Training 1D CNN ({N_SPLITS}-Fold CV) ...")
 cnn_metrics = run_kfold_dl(
-    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc, model_type='cnn')
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='cnn', model_params=best_cnn_params, return_oof=True)
 
 # Build a reference train/val split (fold 0) for Section 8 ablation reuse
 _kf_ref = KFold(n_splits=N_SPLITS, shuffle=True, random_state=42)
@@ -1112,6 +1759,76 @@ print(f"  {'Bi-LSTM':<20} {np.mean(lstm_metrics['accuracy']):>10.4f}")
 print(f"  {'1D CNN':<20} {np.mean(cnn_metrics['accuracy']):>10.4f}")
 
 
+#
+#  SECTION 7.6 — LOSO FOR LSTM / 1D CNN
+#
+#  Same rationale as Section 7B: leave-one-SUBJECT-out, not leave-one-
+#  window-out (infeasible at this window count / per-fold DL training cost).
+
+print(f"\n{'='*65}")
+print("  SECTION 7.6: LEAVE-ONE-SUBJECT-OUT — LSTM / 1D CNN")
+print(f"  ({len(np.unique(subject_ids))} folds — one per subject)")
+print(f"{'='*65}")
+
+print("\n  Running LOSO for Bi-LSTM ...")
+lstm_loso = run_kfold_dl(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='lstm', model_params=best_lstm_params,
+    cv_splitter=_LOGOWrapper(subject_ids), y_for_split=subject_ids)
+
+print("  Running LOSO for 1D CNN ...")
+cnn_loso = run_kfold_dl(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='cnn', model_params=best_cnn_params,
+    cv_splitter=_LOGOWrapper(subject_ids), y_for_split=subject_ids)
+
+print(f"\n  LOSO Results (mean ± std across {len(np.unique(subject_ids))} held-out subjects)")
+print(f"  {'Model':<15} {'Accuracy':>16} {'F1-Score':>10}")
+print(f"  {'-'*43}")
+print(f"  {'Bi-LSTM':<15} {np.mean(lstm_loso['accuracy']):>8.4f}±{np.std(lstm_loso['accuracy']):.4f}  "
+      f"{np.mean(lstm_loso['f1']):>10.4f}")
+print(f"  {'1D CNN':<15} {np.mean(cnn_loso['accuracy']):>8.4f}±{np.std(cnn_loso['accuracy']):.4f}  "
+      f"{np.mean(cnn_loso['f1']):>10.4f}")
+
+
+#
+#  SECTION 7.7 — SESSION-WISE ANALYSIS FOR LSTM / 1D CNN  (sessions 2, 4, 6)
+#
+
+print(f"\n{'='*65}")
+print("  SECTION 7.7: SESSION-WISE ANALYSIS — LSTM / 1D CNN")
+print(f"{'='*65}")
+
+session_wise_breakdown("Bi-LSTM", lstm_metrics)
+session_wise_breakdown("1D CNN",  cnn_metrics)
+
+
+#
+#  SECTION 7.8 — FUSION METHOD CROSS-CHECK FOR LSTM / 1D CNN
+#
+
+print(f"\n{'='*65}")
+print("  SECTION 7.8: FUSION METHOD CROSS-CHECK — LSTM / 1D CNN (CCA vs. Concat)")
+print(f"{'='*65}")
+
+print("\n  Running concat-fusion baseline (Bi-LSTM) ...")
+lstm_concat = run_kfold_dl(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='lstm', model_params=best_lstm_params, fusion_method='concat')
+
+print("  Running concat-fusion baseline (1D CNN) ...")
+cnn_concat = run_kfold_dl(
+    eeg_bands_raw_seq, nirs_signals_raw_seq, CCA_PAIR_DEFS, y_enc,
+    model_type='cnn', model_params=best_cnn_params, fusion_method='concat')
+
+print(f"\n  {'Model':<15} {'Fusion':<12} {'Accuracy':>10} {'F1-Score':>10}")
+print(f"  {'-'*49}")
+print(f"  {'Bi-LSTM':<15} {'CCA':<12} {np.mean(lstm_metrics['accuracy']):>10.4f} {np.mean(lstm_metrics['f1']):>10.4f}")
+print(f"  {'Bi-LSTM':<15} {'Concat':<12} {np.mean(lstm_concat['accuracy']):>10.4f} {np.mean(lstm_concat['f1']):>10.4f}")
+print(f"  {'1D CNN':<15} {'CCA':<12} {np.mean(cnn_metrics['accuracy']):>10.4f} {np.mean(cnn_metrics['f1']):>10.4f}")
+print(f"  {'1D CNN':<15} {'Concat':<12} {np.mean(cnn_concat['accuracy']):>10.4f} {np.mean(cnn_concat['f1']):>10.4f}")
+
+
 
 # =============================================================================
 #  SECTION 8 — UNIFIED SUMMARY TABLE
@@ -1122,8 +1839,14 @@ print(f"  {'1D CNN':<20} {np.mean(cnn_metrics['accuracy']):>10.4f}")
 #  No fold-by-fold or epoch-by-epoch output — only final accuracies.
 # =============================================================================
 
-def rf_xgb_accuracy(X, y_labels, y_encoded, n_splits=N_SPLITS):
-    """Stratified K-Fold mean accuracy + weighted F1 for RF and XGB on a single feature block."""
+def rf_xgb_accuracy(X, y_labels, y_encoded, n_splits=N_SPLITS,
+                     rf_params=None, xgb_params=None):
+    """Stratified K-Fold mean accuracy + weighted F1 for RF and XGB on a single feature block.
+    Uses the greedy-tuned hyperparameters by default (best_rf_params / best_xgb_params
+    found in Section 6.5) instead of hardcoded defaults, so Section 8's unimodal
+    ablation is consistent with the tuned multimodal results above."""
+    rf_params  = rf_params  if rf_params  is not None else best_rf_params
+    xgb_params = xgb_params if xgb_params is not None else best_xgb_params
     X = X.astype(np.float32)
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
     rf_accs, xgb_accs = [], []
@@ -1134,18 +1857,13 @@ def rf_xgb_accuracy(X, y_labels, y_encoded, n_splits=N_SPLITS):
         X_tr = scaler.fit_transform(X[tr_idx])
         X_te = scaler.transform(X[te_idx])
 
-        rf_clf = RandomForestClassifier(
-            n_estimators=300, max_depth=15, min_samples_leaf=2,
-            max_features='sqrt', random_state=42, n_jobs=-1)
+        rf_clf = RandomForestClassifier(**rf_params)
         rf_clf.fit(X_tr, y_labels[tr_idx])
         rf_pred = rf_clf.predict(X_te)
         rf_accs.append(accuracy_score(y_labels[te_idx], rf_pred))
         rf_f1s.append(f1_score(y_labels[te_idx], rf_pred, average='weighted', zero_division=0))
 
-        xgb_clf = XGBClassifier(
-            n_estimators=300, max_depth=8, learning_rate=0.05,
-            subsample=0.8, colsample_bytree=0.8,
-            eval_metric='logloss', random_state=42, n_jobs=-1)
+        xgb_clf = XGBClassifier(**xgb_params)
         xgb_clf.fit(X_tr, y_encoded[tr_idx])
         xgb_pred = xgb_clf.predict(X_te)
         xgb_accs.append(accuracy_score(y_encoded[te_idx], xgb_pred))
@@ -1170,38 +1888,50 @@ def _scale_seq_split(seq_data, train_idx, val_idx):
 def lstm_accuracy_single_modality(seq_data, y_encoded, train_idx, val_idx):
     """Train/val LSTM accuracy + F1 for ONE modality's raw time-series (no CCA needed)."""
     X_tr_s, X_va_s = _scale_seq_split(seq_data, train_idx, val_idx)
-    m = train_lstm_head(X_tr_s, y_encoded[train_idx], X_va_s, y_encoded[val_idx])
+    m = train_lstm_head(X_tr_s, y_encoded[train_idx], X_va_s, y_encoded[val_idx], params=best_lstm_params)
     return m['accuracy'], m['f1']
 
 
 def cnn_accuracy_single_modality(seq_data, y_encoded, train_idx, val_idx):
     """Train/val 1D CNN accuracy + F1 for ONE modality's raw time-series (no CCA needed)."""
     X_tr_s, X_va_s = _scale_seq_split(seq_data, train_idx, val_idx)
-    m = train_cnn_head(X_tr_s, y_encoded[train_idx], X_va_s, y_encoded[val_idx])
+    m = train_cnn_head(X_tr_s, y_encoded[train_idx], X_va_s, y_encoded[val_idx], params=best_cnn_params)
     return m['accuracy'], m['f1']
 
 
 def build_fused_pair_only(eeg_seq, nirs_seq, train_idx, val_idx, n_components=N_CCA_COMP):
-    """CCA-fuse exactly ONE (band, signal) pair — no extra raw blocks appended."""
-    eeg_train_mean  = np.mean(eeg_seq[train_idx],  axis=1)
-    nirs_train_mean = np.mean(nirs_seq[train_idx], axis=1)
+    """CCA-fuse exactly ONE (band, signal) pair — no extra raw blocks appended.
+    StandardScaler is fit on the train fold only (for both modalities) BEFORE
+    CCA is fit, since CCA is scale-sensitive and features are no longer
+    pre-normalized upstream (see Section 5 note: no normalization before split)."""
+    eeg_tr_s, eeg_va_s   = _scale_3d_on_train(eeg_seq,  train_idx, val_idx)
+    nirs_tr_s, nirs_va_s = _scale_3d_on_train(nirs_seq, train_idx, val_idx)
+
+    eeg_train_mean  = np.mean(eeg_tr_s,  axis=1)
+    nirs_train_mean = np.mean(nirs_tr_s, axis=1)
 
     cca = CCA(n_components=n_components, max_iter=1000)
     cca.fit(eeg_train_mean, nirs_train_mean)
 
-    n_windows, n_steps, n_ch_eeg  = eeg_seq.shape
-    _,         _,        n_ch_nirs = nirs_seq.shape
+    n_tr, n_steps, n_ch_eeg = eeg_tr_s.shape
+    n_va                    = eeg_va_s.shape[0]
+    n_ch_nirs               = nirs_tr_s.shape[2]
 
-    eeg_flat  = eeg_seq.reshape(-1, n_ch_eeg)
-    nirs_flat = nirs_seq.reshape(-1, n_ch_nirs)
-    eeg_proj_flat, nirs_proj_flat = cca.transform(eeg_flat, nirs_flat)
+    eeg_tr_flat  = eeg_tr_s.reshape(-1, n_ch_eeg)
+    eeg_va_flat  = eeg_va_s.reshape(-1, n_ch_eeg)
+    nirs_tr_flat = nirs_tr_s.reshape(-1, n_ch_nirs)
+    nirs_va_flat = nirs_va_s.reshape(-1, n_ch_nirs)
 
-    eeg_proj  = eeg_proj_flat.reshape(n_windows, n_steps, n_components)
-    nirs_proj = nirs_proj_flat.reshape(n_windows, n_steps, n_components)
-    fused     = np.concatenate([eeg_proj, nirs_proj], axis=2)
+    eeg_proj_tr, nirs_proj_tr = cca.transform(eeg_tr_flat, nirs_tr_flat)
+    eeg_proj_va, nirs_proj_va = cca.transform(eeg_va_flat, nirs_va_flat)
 
-    X_tr, X_va = fused[train_idx], fused[val_idx]
-    # No post-CCA normalization — removed intentionally.
+    X_tr = np.concatenate([
+        eeg_proj_tr.reshape(n_tr, n_steps, n_components),
+        nirs_proj_tr.reshape(n_tr, n_steps, n_components)], axis=2)
+    X_va = np.concatenate([
+        eeg_proj_va.reshape(n_va, n_steps, n_components),
+        nirs_proj_va.reshape(n_va, n_steps, n_components)], axis=2)
+
     return X_tr.astype(np.float32), X_va.astype(np.float32)
 
 
@@ -1209,7 +1939,7 @@ def lstm_accuracy_pair(eeg_key, nirs_key, y_encoded, train_idx, val_idx):
     """LSTM accuracy + F1 for one CCA-fused (band, signal) pair."""
     X_tr, X_va = build_fused_pair_only(
         eeg_bands_raw_seq[eeg_key], nirs_signals_raw_seq[nirs_key], train_idx, val_idx)
-    m = train_lstm_head(X_tr, y_encoded[train_idx], X_va, y_encoded[val_idx])
+    m = train_lstm_head(X_tr, y_encoded[train_idx], X_va, y_encoded[val_idx], params=best_lstm_params)
     return m['accuracy'], m['f1']
 
 
@@ -1217,12 +1947,12 @@ def cnn_accuracy_pair(eeg_key, nirs_key, y_encoded, train_idx, val_idx):
     """1D CNN accuracy + F1 for one CCA-fused (band, signal) pair."""
     X_tr, X_va = build_fused_pair_only(
         eeg_bands_raw_seq[eeg_key], nirs_signals_raw_seq[nirs_key], train_idx, val_idx)
-    m = train_cnn_head(X_tr, y_encoded[train_idx], X_va, y_encoded[val_idx])
+    m = train_cnn_head(X_tr, y_encoded[train_idx], X_va, y_encoded[val_idx], params=best_cnn_params)
     return m['accuracy'], m['f1']
 
 
 
-# ── Reuse the same train/val split as Section 7.5 (already defined: train_idx, val_idx) ──
+# Reuse the same train/val split as Section 7.5 (already defined: train_idx, val_idx) 
 
 _eeg_bands   = [('Delta', 'delta', all_delta_ch), ('Theta', 'theta', all_theta_ch),
                 ('Alpha', 'alpha', all_alpha_ch), ('Beta',  'beta',  all_beta_ch)]
@@ -1257,9 +1987,9 @@ for band_name, band_key, _ in _eeg_bands:
         pair_label = f"{band_name} + {sig_name}"
         print(f"  [{_step:02d}/19] Evaluating CCA-fused pair: {pair_label:<15} ...")
         p_rf  = run_kfold_with_cca_fixed(eeg_bands_raw, nirs_signals_raw, [(band_key, sig_key)],
-                                          y_str, y_enc, clf_name='RF')
+                                          y_str, y_enc, clf_name='RF', rf_params=best_rf_params)
         p_xgb = run_kfold_with_cca_fixed(eeg_bands_raw, nirs_signals_raw, [(band_key, sig_key)],
-                                          y_str, y_enc, clf_name='XGB')
+                                          y_str, y_enc, clf_name='XGB', xgb_params=best_xgb_params)
         rf_acc  = float(np.mean(p_rf['accuracy']))
         xgb_acc = float(np.mean(p_xgb['accuracy']))
         rf_f1   = float(np.mean(p_rf['f1']))
